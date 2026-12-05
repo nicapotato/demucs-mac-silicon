@@ -44,6 +44,7 @@ set(WORKER_SRC
     src/layers.c
     src/transformer.c
     src/htdemucs.c
+    src/decomb.c
     src/apply.c)
 
 find_path(LAME_INCLUDE_DIR lame/lame.h
@@ -69,7 +70,8 @@ endif()
 
 add_library(demucs_c_core STATIC ${WORKER_SRC})
 target_include_directories(demucs_c_core PUBLIC src "${LAME_INCLUDE_DIR}")
-target_link_libraries(demucs_c_core PUBLIC mlxc mlx ${LAME_LINK_LIBS})
+target_link_libraries(demucs_c_core PUBLIC mlxc mlx ${LAME_LINK_LIBS}
+                      "-framework Accelerate")
 set_target_properties(demucs_c_core PROPERTIES LINKER_LANGUAGE CXX)
 
 add_executable(demucs_mlx_worker src/main.c)
@@ -91,3 +93,11 @@ set_target_properties(test_compare PROPERTIES LINKER_LANGUAGE CXX)
 add_executable(test_ola src/test_ola.c)
 target_link_libraries(test_ola PRIVATE demucs_c_core)
 set_target_properties(test_ola PROPERTIES LINKER_LANGUAGE CXX)
+
+add_executable(test_decomb src/test_decomb.c)
+target_link_libraries(test_decomb PRIVATE demucs_c_core)
+set_target_properties(test_decomb PROPERTIES LINKER_LANGUAGE CXX)
+
+add_executable(test_resample src/test_resample.c)
+target_link_libraries(test_resample PRIVATE demucs_c_core)
+set_target_properties(test_resample PROPERTIES LINKER_LANGUAGE CXX)

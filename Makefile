@@ -81,6 +81,8 @@ worker-c-test: worker-c
 	./worker-c/build/test_kernels
 	./worker-c/build/test_stft
 	./worker-c/build/test_ola
+	./worker-c/build/test_resample
+	./worker-c/build/test_decomb
 	@if [ -f models/htdemucs_6s.safetensors ] && [ -f goldens/htdemucs_6s/goldens.safetensors ]; then \
 		./worker-c/build/test_compare models/htdemucs_6s.safetensors models/htdemucs_6s.json goldens/htdemucs_6s/goldens.safetensors goldens/htdemucs_6s/mix.wav; \
 	else \

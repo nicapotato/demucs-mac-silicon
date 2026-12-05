@@ -1,5 +1,6 @@
 #include "audio.h"
 
+#include <Accelerate/Accelerate.h>
 #include <lame/lame.h>
 #include <math.h>
 #include <stdint.h>
@@ -135,6 +136,85 @@ DcWav dc_wav_read(const char *path) {
   return wav;
 }
 
+/* Band-limited resampling: a Kaiser-windowed sinc, one filter row per output phase.
+ *
+ * The passband runs to 0.907 of the lower Nyquist (20 kHz for 44.1 kHz) and the
+ * stopband starts at that Nyquist, 100 dB down, so nothing above it folds back.
+ * Linear interpolation, which this replaces, lost 2.5 dB at 11-15 kHz going from
+ * 48 kHz to 44.1 kHz and left its images about 40 dB under the music. */
+#define DC_RS_ATTEN_DB 100.0
+#define DC_RS_PASS 0.907
+/* Above this many phases (odd rate pairs) rows are interpolated instead of exact. */
+#define DC_RS_MAX_PHASES 4096
+
+static double dc_bessel_i0(double x) {
+  double sum = 1.0;
+  double term = 1.0;
+  double q = x * x / 4.0;
+  for (int k = 1; k < 200; k++) {
+    term *= q / ((double)k * (double)k);
+    sum += term;
+    if (term < sum * 1e-17) {
+      break;
+    }
+  }
+  return sum;
+}
+
+static int64_t dc_gcd64(int64_t a, int64_t b) {
+  while (b) {
+    int64_t t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+
+typedef struct {
+  int taps;   /* per row; even */
+  int phases; /* rows 0..phases inclusive: row p is the filter for fraction p/phases */
+  float *rows;
+} DcResampleFilter;
+
+/* Row p, tap j weights input sample (q + j - taps/2 + 1) for an output at q + p/phases. */
+static DcResampleFilter dc_resample_filter(int src_sr, int dst_sr, int phases) {
+  double nyq = 0.5 * (double)(src_sr < dst_sr ? src_sr : dst_sr);
+  double pass = DC_RS_PASS * nyq;
+  double cutoff = 0.5 * (pass + nyq) / (double)src_sr; /* cycles per input sample */
+  double width = 2.0 * M_PI * (nyq - pass) / (double)src_sr;
+  int taps = (int)ceil((DC_RS_ATTEN_DB - 8.0) / (2.285 * width));
+  taps += taps & 1;
+  double beta = 0.1102 * (DC_RS_ATTEN_DB - 8.7);
+  double i0_beta = dc_bessel_i0(beta);
+  int half = taps / 2;
+
+  DcResampleFilter f = {taps, phases, NULL};
+  f.rows = (float *)malloc((size_t)(phases + 1) * (size_t)taps * sizeof(float));
+  double *row = (double *)malloc((size_t)taps * sizeof(double));
+  if (!f.rows || !row) {
+    dc_die("oom resample filter");
+  }
+  for (int p = 0; p <= phases; p++) {
+    double frac = (double)p / (double)phases;
+    double sum = 0.0;
+    for (int j = 0; j < taps; j++) {
+      double tau = (double)(j - half + 1) - frac;
+      double u = tau / (double)half;
+      double w = u * u < 1.0 ? dc_bessel_i0(beta * sqrt(1.0 - u * u)) / i0_beta : 0.0;
+      double x = 2.0 * M_PI * cutoff * tau;
+      double sinc = fabs(x) < 1e-12 ? 1.0 : sin(x) / x;
+      row[j] = 2.0 * cutoff * sinc * w;
+      sum += row[j];
+    }
+    /* Unity gain at DC for every phase. */
+    for (int j = 0; j < taps; j++) {
+      f.rows[(size_t)p * (size_t)taps + (size_t)j] = (float)(row[j] / sum);
+    }
+  }
+  free(row);
+  return f;
+}
+
 void dc_wav_resample(DcWav *wav, int target_sr) {
   if (!wav || !wav->data) {
     dc_die("dc_wav_resample: empty wav");
@@ -154,32 +234,56 @@ void dc_wav_resample(DcWav *wav, int target_sr) {
     dc_die("dc_wav_resample: bad output length %lld", (long long)new_frames_i);
   }
   int new_frames = (int)new_frames_i;
+
+  /* Output sample t sits at input position t * down / up. */
+  int64_t g = dc_gcd64(wav->sample_rate, target_sr);
+  int64_t up = (int64_t)target_sr / g;
+  int64_t down = (int64_t)wav->sample_rate / g;
+  int exact = up <= DC_RS_MAX_PHASES;
+  DcResampleFilter f =
+      dc_resample_filter(wav->sample_rate, target_sr, exact ? (int)up : DC_RS_MAX_PHASES);
+  int taps = f.taps;
+  int half = taps / 2;
+
   float *out =
       (float *)malloc((size_t)wav->channels * (size_t)new_frames * sizeof(float));
-  if (!out) {
+  /* Input with `half` zeros on each side, so every filter row fits. */
+  size_t padded_len = (size_t)wav->frames + (size_t)taps;
+  float *padded = (float *)calloc(padded_len, sizeof(float));
+  float *blend = (float *)malloc((size_t)taps * sizeof(float));
+  if (!out || !padded || !blend) {
     dc_die("oom resample buffer");
   }
-  double ratio = (double)wav->sample_rate / (double)target_sr;
   for (int c = 0; c < wav->channels; c++) {
-    const float *src = wav->data + (size_t)c * (size_t)wav->frames;
+    memcpy(padded + half, wav->data + (size_t)c * (size_t)wav->frames,
+           (size_t)wav->frames * sizeof(float));
     float *dst = out + (size_t)c * (size_t)new_frames;
     for (int t = 0; t < new_frames; t++) {
-      double src_t = (double)t * ratio;
-      int i0 = (int)src_t;
-      int i1 = i0 + 1;
-      if (i0 < 0) {
-        i0 = 0;
+      int64_t pos = (int64_t)t * down;
+      int64_t q = pos / up;
+      int64_t r = pos % up;
+      /* Tap j reads input q + j - half + 1, which is padded[q + j + 1]. */
+      const float *x = padded + q + 1;
+      const float *row;
+      if (exact) {
+        row = f.rows + (size_t)r * (size_t)taps;
+      } else {
+        double ph = (double)r / (double)up * (double)f.phases;
+        int p0 = (int)ph;
+        float a = (float)(ph - (double)p0);
+        const float *r0 = f.rows + (size_t)p0 * (size_t)taps;
+        const float *r1 = r0 + taps;
+        for (int j = 0; j < taps; j++) {
+          blend[j] = r0[j] + a * (r1[j] - r0[j]);
+        }
+        row = blend;
       }
-      if (i0 >= wav->frames) {
-        i0 = wav->frames - 1;
-      }
-      if (i1 >= wav->frames) {
-        i1 = wav->frames - 1;
-      }
-      float frac = (float)(src_t - (double)i0);
-      dst[t] = src[i0] + frac * (src[i1] - src[i0]);
+      vDSP_dotpr(x, 1, row, 1, &dst[t], (vDSP_Length)taps);
     }
   }
+  free(blend);
+  free(padded);
+  free(f.rows);
   free(wav->data);
   wav->data = out;
   wav->frames = new_frames;
@@ -298,6 +402,7 @@ void dc_mp3_write(const char *path, const float *planar, int channels,
   lame_set_brate(gfp, bitrate_kbps);
   lame_set_quality(gfp, 2); /* match Python lameenc.set_quality(2) */
   lame_set_mode(gfp, channels == 1 ? MONO : STEREO);
+  lame_set_bWriteVbrTag(gfp, 1); /* reserves the info frame written after the flush */
   if (lame_init_params(gfp) < 0) {
     lame_close(gfp);
     dc_die("lame_init_params failed for %s", path);
@@ -375,6 +480,21 @@ void dc_mp3_write(const char *path, const float *planar, int channels,
     lame_close(gfp);
     remove(path);
     dc_die("mp3 flush write failed %s", path);
+  }
+
+  /* LAME kept the first frame of the stream free for its info tag, which holds the
+   * encoder delay and padding. Left empty, that frame decodes as 1152 samples of
+   * silence and players have nothing to trim by: the stem plays 2257 samples
+   * (51 ms) late. Filled in, dr_mp3 and ffmpeg start on the first real sample. */
+  size_t tag = lame_get_lametag_frame(gfp, mp3buf, (size_t)mp3_cap);
+  if (tag == 0 || tag > (size_t)mp3_cap || fseek(fp, 0, SEEK_SET) != 0 ||
+      fwrite(mp3buf, 1, tag, fp) != tag) {
+    free(tile);
+    free(mp3buf);
+    fclose(fp);
+    lame_close(gfp);
+    remove(path);
+    dc_die("mp3 info frame write failed %s", path);
   }
   free(tile);
   free(mp3buf);

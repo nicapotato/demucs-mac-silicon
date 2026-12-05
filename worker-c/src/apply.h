@@ -14,6 +14,7 @@ typedef struct {
   int batch_size;
   unsigned seed;
   int use_seed;
+  int decomb; /* subtract each segment's frame-locked comb (decomb.h) */
   DcProgressFn on_progress;
   void *progress_user;
 } DcApplyOpts;

@@ -25,6 +25,19 @@ static void dc_time_log(const char *stage, double t0) {
   fprintf(stderr, "dc_timing %s %.3fs\n", stage, dc_now_s() - t0);
 }
 
+static void dc_memory_log(const char *stage) {
+  if (!g_timing) {
+    return;
+  }
+  size_t active = 0, cache = 0, peak = 0;
+  mlx_get_active_memory(&active);
+  mlx_get_cache_memory(&cache);
+  mlx_get_peak_memory(&peak);
+  fprintf(stderr, "dc_memory %s active %.2f GB cache %.2f GB peak %.2f GB\n", stage,
+          (double)active / 1073741824.0, (double)cache / 1073741824.0,
+          (double)peak / 1073741824.0);
+}
+
 static void dc_set_metallib_beside_exe(const char *argv0) {
   char exe[1024];
   uint32_t n = sizeof(exe);
@@ -115,6 +128,7 @@ int main(int argc, char **argv) {
   int compile_fwd = 0;
   int write_mp3 = 0;
   int mp3_bitrate = 128;
+  int decomb = 0;
   const char *tracks[64];
   int ntracks = 0;
 
@@ -154,6 +168,10 @@ int main(int argc, char **argv) {
       return 0;
     } else if (strcmp(argv[i], "--prefetch-tracks") == 0 && i + 1 < argc) {
       ++i; /* GUI always passes this; C worker has no prefetch. */
+    } else if (strcmp(argv[i], "--decomb") == 0) {
+      decomb = 1;
+    } else if (strcmp(argv[i], "--no-decomb") == 0) {
+      decomb = 0;
     } else if (strcmp(argv[i], "--mp3") == 0) {
       write_mp3 = 1;
     } else if (strcmp(argv[i], "--mp3-bitrate") == 0 && i + 1 < argc) {
@@ -173,6 +191,8 @@ int main(int argc, char **argv) {
             "  -n " DC_MODEL_NAME " (only model)  --weights FILE.safetensors --config FILE.json\n"
             "  -o DIR --track-name NAME --overlap F --shifts N --seed N\n"
             "  -b N --no-split --progress-json --compile --mp3 --mp3-bitrate N\n"
+            "  --decomb subtracts the 1024-sample frame-locked comb from each segment\n"
+            "  (default off; --no-decomb says so explicitly)\n"
             "  --prefetch-tracks N is accepted and ignored (GUI compatibility)\n");
     return 2;
   }
@@ -207,6 +227,14 @@ int main(int argc, char **argv) {
        model_name);
 
   double t0 = dc_now_s();
+  /* MLX keeps freed buffers for reuse, by default up to most of the machine's
+   * memory. A limit trades speed for footprint: on a 15-minute song, 8 GB cuts the
+   * peak from 51 GB to 19 GB and costs 30% more time. */
+  const char *cache_env = getenv("DC_CACHE_LIMIT_GB");
+  if (cache_env && cache_env[0]) {
+    size_t previous = 0;
+    mlx_set_cache_limit(&previous, (size_t)(strtod(cache_env, NULL) * 1073741824.0));
+  }
   mlx_stream stream = mlx_default_gpu_stream_new();
   DcWeights wts = dc_weights_load(weights, config, stream);
   DcModel model;
@@ -232,6 +260,7 @@ int main(int argc, char **argv) {
   opts.batch_size = batch_size;
   opts.seed = (unsigned)seed;
   opts.use_seed = use_seed;
+  opts.decomb = decomb;
 
   for (int t = 0; t < ntracks; t++) {
     char stem[256];
@@ -267,6 +296,12 @@ int main(int argc, char **argv) {
     dc_eval(stems);
     dc_sync(stream);
     dc_time_log("apply", t0);
+    dc_memory_log("apply");
+    /* The overlap-add leaves MLX holding every buffer it freed (45 GB after a
+     * 15-minute song on a 64 GB Mac). Nothing below needs them: hand them back
+     * before the stems are encoded. */
+    mlx_clear_cache();
+    dc_memory_log("after clear");
 
     int S = wts.cfg.n_sources;
     int C = dc_dim(stems, 2);

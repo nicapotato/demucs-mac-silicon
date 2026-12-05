@@ -1,5 +1,7 @@
 #include "apply.h"
 
+#include "decomb.h"
+
 #include <stdint.h>
 
 /* CPython 3 MT19937 — matches random.Random(seed).randint. */
@@ -126,6 +128,16 @@ static void note_progress(const DcApplyOpts *opts, int *done, int total) {
   }
 }
 
+/* The model's output for one segment, comb removed when asked. Takes `seg`. */
+static mlx_array finish_segment(mlx_array seg, const DcApplyOpts *opts, mlx_stream s) {
+  if (!opts->decomb) {
+    return seg;
+  }
+  mlx_array clean = dc_subtract_comb(seg, s);
+  mlx_array_free(seg);
+  return clean;
+}
+
 static mlx_array ola_weight(int segment_length, float transition_power,
                             mlx_stream s) {
   int half = segment_length / 2;
@@ -226,7 +238,7 @@ mlx_array dc_apply_model(DcModel *m, mlx_array mix, const DcApplyOpts *opts) {
     int valid = m->w->cfg.valid_length;
     mlx_array padded = padded_chunk(mix, 0, length, valid, s);
     mlx_array out = dc_model_forward(m, padded);
-    mlx_array trim = dc_center_trim(out, length, s);
+    mlx_array trim = finish_segment(dc_center_trim(out, length, s), opts, s);
     mlx_array_free(padded);
     mlx_array_free(out);
     if (opts->on_progress) {
@@ -303,7 +315,7 @@ mlx_array dc_apply_model(DcModel *m, mlx_array mix, const DcApplyOpts *opts) {
         mlx_array chunk = dc_slice_axis(yb, 0, k, k + 1, s);
         int r4[4] = {baudio, So, Oc, Ot};
         mlx_array c4 = dc_reshape(chunk, r4, 4, s);
-        mlx_array ct = dc_center_trim(c4, segment_length, s);
+        mlx_array ct = finish_segment(dc_center_trim(c4, segment_length, s), opts, s);
         int off = offsets[batch_idx[k]];
         int end = off + segment_length;
         int wshape[4] = {1, 1, 1, segment_length};
@@ -344,7 +356,7 @@ mlx_array dc_apply_model(DcModel *m, mlx_array mix, const DcApplyOpts *opts) {
       }
       mlx_array ch = padded_chunk(mix, offsets[i], this_len, valid, s);
       mlx_array y = dc_model_forward(m, ch);
-      mlx_array ct = dc_center_trim(y, this_len, s);
+      mlx_array ct = finish_segment(dc_center_trim(y, this_len, s), opts, s);
       mlx_array wsl = dc_slice_last(weight, 0, this_len, s);
       int wshape[4] = {1, 1, 1, this_len};
       mlx_array wr = dc_reshape(wsl, wshape, 4, s);

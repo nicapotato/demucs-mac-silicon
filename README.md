@@ -61,6 +61,32 @@ Environment:
 | `DEMUCS_MLX_PYTHON` | Python used by `scripts/freeze_worker.sh` |
 | `DEMUCS_MLX_WORKER_DIST` | Freeze output dir (default `dist/worker`) |
 
+## Output quality
+
+htdemucs works on STFT frames 1024 samples apart, and what it adds identically to every frame
+comes out as steady tones at multiples of 43.07 Hz. `scripts/comb_meter.py` measures that comb:
+
+```bash
+uv run python scripts/comb_meter.py STEMS_DIR --without guitar   # every stem, plus the mix
+```
+
+It reports, per band, the level of the part that repeats every 1024 samples, how far that is
+above the same measurement at 1019 and 1031 samples, and the share of the song where it stands
+out ("locked"). Current workers leave it at -98 dBFS or lower, in stems that are otherwise
+silent. `tests/test_comb_meter.py` fails if a locked band rises above -85 dBFS.
+
+worker-c only:
+
+- `--decomb` subtracts each segment's comb before the segments are added together
+  (`worker-c/src/decomb.c`). Off by default: on full songs it lowers the comb by 9 to 12 dB,
+  which is inaudible either way. `--no-decomb` is the default spelled out.
+- Input that is not 44.1 kHz is converted with a Kaiser-windowed sinc resampler (flat within
+  0.1 dB to 20 kHz, images and aliases below -90 dB; `worker-c/build/test_resample`).
+  Stems are written at 44.1 kHz.
+- MP3 stems start with LAME's info frame (encoder delay and padding), so dr_mp3 and ffmpeg
+  decode exactly the stem's samples. Without it they played 2257 samples (51 ms) late.
+  worker-py's MP3s (lameenc) have no info frame and decode 1105 samples (25 ms) late.
+
 ## Build
 
 ```bash
